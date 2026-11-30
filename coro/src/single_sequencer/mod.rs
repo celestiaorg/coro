@@ -135,7 +135,7 @@ use std::{
 use async_trait::async_trait;
 use bytes::{Buf, BufMut, Bytes};
 use commonware_codec::{Decode, DecodeExt, Encode, EncodeSize, FixedSize, Read, ReadExt, Write};
-use commonware_runtime::{Clock, Storage};
+use commonware_runtime::{BufferPooler, Clock, Metrics, Storage};
 use sha2::{Digest, Sha256};
 use tokio::sync::Mutex;
 
@@ -289,6 +289,7 @@ pub trait Application: Send + 'static {
 
 pub struct SingleSequencer<C, B, A>
 where
+    C: Clock + Storage + Metrics + BufferPooler,
     A: Application,
 {
     context: Arc<C>,
@@ -303,7 +304,7 @@ where
 
 impl<C, B, A> SingleSequencer<C, B, A>
 where
-    C: Clock + Storage + Send + Sync + 'static,
+    C: Clock + Storage + Metrics + BufferPooler + Send + Sync + 'static,
     B: Backend,
     A: Application,
 {
@@ -412,16 +413,7 @@ where
     /// Returns archived batches that do not yet have a durable published cursor.
     pub async fn unpublished_archived_batches(&self) -> Result<Vec<BatchNumber>, A::Error> {
         self.ensure_initialized().await?;
-        let mut sequences = Vec::new();
-        for record in self.store.archived_batches().await? {
-            let archived = record.validate()?;
-            if archived.blob_ref.is_none()
-                && self.store.load_cursor(archived.sequence).await?.is_none()
-            {
-                sequences.push(archived.sequence);
-            }
-        }
-        Ok(sequences)
+        Ok(self.store.unpublished_sequences().await?)
     }
 
     /// Publishes a previously archived batch and records its canonical cursor.
@@ -775,12 +767,6 @@ fn millis_to_system_time(millis: u64) -> crate::Result<SystemTime> {
     UNIX_EPOCH
         .checked_add(Duration::from_millis(millis))
         .ok_or_else(|| Error::Decode("stored timestamp overflowed system time".into()))
-}
-
-impl BatchNumber {
-    fn encode_key(self) -> [u8; 8] {
-        self.0.to_be_bytes()
-    }
 }
 
 impl StoreState {

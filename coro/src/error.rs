@@ -28,6 +28,20 @@ pub enum Error {
     Storage(commonware_runtime::Error),
     #[error("timeout")]
     Timeout,
+    #[error("journal error: {0}")]
+    Journal(String),
+}
+
+impl From<commonware_storage::journal::Error> for Error {
+    fn from(value: commonware_storage::journal::Error) -> Self {
+        Self::Journal(value.to_string())
+    }
+}
+
+impl From<commonware_storage::archive::Error> for Error {
+    fn from(value: commonware_storage::archive::Error) -> Self {
+        Self::Journal(value.to_string())
+    }
 }
 
 impl From<commonware_codec::Error> for Error {
