@@ -1503,6 +1503,46 @@ mod tests {
     }
 
     #[test]
+    fn restart_with_empty_ingress_does_not_drop_new_txs() {
+        let executor = deterministic::Runner::default();
+        executor.start(|context| async move {
+            let context = Arc::new(context);
+            let backend = MockBackend::new();
+            let make = || {
+                SingleSequencer::from_shared(
+                    context.clone(),
+                    Publisher::from_shared(context.clone(), backend.clone(), publisher_config()),
+                    Reader::from_shared(context.clone(), backend.clone(), reader_config()),
+                    sequencer_config(),
+                    TestApp::default(),
+                )
+            };
+
+            let first = make();
+            first.submit(1).await.unwrap();
+            first.submit(2).await.unwrap();
+            first.process_ready().await.unwrap().unwrap();
+            drop(first);
+
+            // Restart: all ingress was archived and pruned, so the ingress partition is empty.
+            let restarted = make();
+            restarted.recover().await.unwrap();
+            restarted.submit(3).await.unwrap();
+            restarted.submit(4).await.unwrap();
+            let cursor = restarted
+                .process_ready()
+                .await
+                .unwrap()
+                .expect("new txs must not be pruned");
+            assert_eq!(cursor.sequence, BatchNumber(1));
+            assert_eq!(
+                restarted.payload(BatchNumber(1)).await.unwrap().unwrap(),
+                Bytes::from([3u64.to_be_bytes(), 4u64.to_be_bytes()].concat())
+            );
+        });
+    }
+
+    #[test]
     fn published_head_advances_only_after_cursor_materializes() {
         let executor = deterministic::Runner::default();
         executor.start(|context| async move {
