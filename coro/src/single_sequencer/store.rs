@@ -94,6 +94,13 @@ where
             .last()
             .map(|(position, _)| position.saturating_add(1))
             .unwrap_or(0);
+        // Archived ingress is pruned, so after a restart with every tx archived the ingress
+        // partition is empty. Resume after the highest archived position, otherwise new txs reuse
+        // already-archived positions and the next cut prunes them as if they were archived.
+        let next_ingress_position = match self.max_archived_ingress_position().await? {
+            Some(last) => next_ingress_position.max(last.saturating_add(1)),
+            None => next_ingress_position,
+        };
         let next_sequence = self.next_sequence_from_storage().await?.unwrap_or(0);
         Ok(StoreState {
             initialized: true,
