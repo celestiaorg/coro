@@ -400,6 +400,25 @@ where
         Self::put_cursor(guard.as_mut().expect("opened"), cursor).await
     }
 
+    /// Writes several cursors with one durable sync (cursors that already exist are skipped).
+    pub(crate) async fn write_cursors(&self, cursors: &[BatchCursor]) -> crate::Result<()> {
+        let mut guard = self.open().await?;
+        let db = guard.as_mut().expect("opened");
+        let mut wrote = false;
+        for cursor in cursors {
+            let index = cursor.sequence.0;
+            if db.cursors.has(Identifier::Index(index)).await? {
+                continue;
+            }
+            db.cursors.put(index, U64::new(index), cursor.clone()).await?;
+            wrote = true;
+        }
+        if wrote {
+            db.cursors.sync().await?;
+        }
+        Ok(())
+    }
+
     async fn put_cursor(db: &mut Db<S, M>, cursor: &BatchCursor) -> crate::Result<()> {
         let index = cursor.sequence.0;
         if db.cursors.has(Identifier::Index(index)).await? {

@@ -482,6 +482,39 @@ where
         Ok(Some(cursor))
     }
 
+    /// Batch form of [`Self::record_published_cursor`]: validates every cursor against the local
+    /// archive and makes all new ones durable with a single sync. Returns one entry per input, in
+    /// order (`None` when that sequence is not archived locally).
+    pub async fn record_published_cursors(
+        &self,
+        cursors: Vec<BatchCursor>,
+    ) -> Result<Vec<Option<BatchCursor>>, A::Error> {
+        let _writer = self.writer.lock().await;
+        self.ensure_initialized().await?;
+        let mut out = Vec::with_capacity(cursors.len());
+        let mut fresh = Vec::new();
+        for cursor in cursors {
+            if let Some(existing) = self.store.load_cursor(cursor.sequence).await? {
+                if existing != cursor {
+                    return Err(Error::SubmissionConflict.into());
+                }
+                out.push(Some(existing));
+                continue;
+            }
+            let Some(record) = self.store.load_archive(cursor.sequence).await? else {
+                out.push(None);
+                continue;
+            };
+            if record.payload_hash != cursor.payload_hash {
+                return Err(Error::SubmissionConflict.into());
+            }
+            fresh.push(cursor.clone());
+            out.push(Some(cursor));
+        }
+        self.store.write_cursors(&fresh).await?;
+        Ok(out)
+    }
+
     pub async fn recover(&self) -> Result<RecoveryReport, A::Error> {
         let _writer = self.writer.lock().await;
         self.ensure_initialized().await?;
@@ -1232,6 +1265,117 @@ mod tests {
                 sequencer.unpublished_archived_batches().await.unwrap(),
                 Vec::new()
             );
+        });
+    }
+
+    #[test]
+    fn record_published_cursors_records_a_shared_blob_in_one_call() {
+        let executor = deterministic::Runner::default();
+        executor.start(|context| async move {
+            let context = Arc::new(context);
+            let backend = MockBackend::new();
+            let sequencer = SingleSequencer::from_shared(
+                context.clone(),
+                Publisher::from_shared(context.clone(), backend.clone(), publisher_config()),
+                Reader::from_shared(context, backend, reader_config()),
+                sequencer_config(),
+                TestApp::default(),
+            );
+
+            sequencer.submit(1).await.unwrap();
+            sequencer.submit(2).await.unwrap();
+            let first = sequencer.archive_ready().await.unwrap().unwrap();
+            sequencer.submit(3).await.unwrap();
+            sequencer.submit(4).await.unwrap();
+            let second = sequencer.archive_ready().await.unwrap().unwrap();
+
+            // Both batches were published inside one external blob (e.g. a time-bound bundle).
+            let blob_ref = BlobRef {
+                height: 42,
+                namespace: namespace(),
+                commitment: BlobCommitment([7; 32]),
+            };
+            let cursor = |archived: &ArchivedBatch<TestMetadata>| BatchCursor {
+                sequence: archived.sequence,
+                blob_ref: blob_ref.clone(),
+                payload_hash: archived.payload_hash,
+            };
+            let unknown = BatchCursor {
+                sequence: BatchNumber(9),
+                blob_ref: blob_ref.clone(),
+                payload_hash: [0; 32],
+            };
+
+            let recorded = sequencer
+                .record_published_cursors(vec![cursor(&first), cursor(&second), unknown])
+                .await
+                .unwrap();
+            assert_eq!(
+                recorded,
+                vec![Some(cursor(&first)), Some(cursor(&second)), None]
+            );
+            assert_eq!(sequencer.published_head().await.unwrap(), Some(second.sequence));
+            assert!(sequencer
+                .unpublished_archived_batches()
+                .await
+                .unwrap()
+                .is_empty());
+
+            // Replaying the same cursors is a no-op.
+            assert_eq!(
+                sequencer
+                    .record_published_cursors(vec![cursor(&first), cursor(&second)])
+                    .await
+                    .unwrap(),
+                vec![Some(cursor(&first)), Some(cursor(&second))]
+            );
+
+            // A different blob for an already-published batch is a conflict.
+            let mut moved = cursor(&first);
+            moved.blob_ref.height = 43;
+            assert!(sequencer.record_published_cursors(vec![moved]).await.is_err());
+        });
+    }
+
+    #[test]
+    fn record_published_cursors_rejects_payload_mismatch_without_writing() {
+        let executor = deterministic::Runner::default();
+        executor.start(|context| async move {
+            let context = Arc::new(context);
+            let backend = MockBackend::new();
+            let sequencer = SingleSequencer::from_shared(
+                context.clone(),
+                Publisher::from_shared(context.clone(), backend.clone(), publisher_config()),
+                Reader::from_shared(context, backend, reader_config()),
+                sequencer_config(),
+                TestApp::default(),
+            );
+
+            sequencer.submit(1).await.unwrap();
+            sequencer.submit(2).await.unwrap();
+            let first = sequencer.archive_ready().await.unwrap().unwrap();
+            sequencer.submit(3).await.unwrap();
+            sequencer.submit(4).await.unwrap();
+            let second = sequencer.archive_ready().await.unwrap().unwrap();
+
+            let blob_ref = BlobRef {
+                height: 42,
+                namespace: namespace(),
+                commitment: BlobCommitment([7; 32]),
+            };
+            let good = BatchCursor {
+                sequence: first.sequence,
+                blob_ref: blob_ref.clone(),
+                payload_hash: first.payload_hash,
+            };
+            let bad = BatchCursor {
+                sequence: second.sequence,
+                blob_ref,
+                payload_hash: [9; 32],
+            };
+
+            assert!(sequencer.record_published_cursors(vec![good, bad]).await.is_err());
+            assert_eq!(sequencer.published_head().await.unwrap(), None);
         });
     }
 
