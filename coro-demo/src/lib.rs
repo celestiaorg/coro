@@ -44,7 +44,13 @@ pub trait SequencerHistory: Send + Sync + 'static {
 #[async_trait]
 impl<C, B, A> SequencerHistory for SingleSequencer<C, B, A>
 where
-    C: commonware_runtime::Clock + commonware_runtime::Storage + Send + Sync + 'static,
+    C: commonware_runtime::Clock
+        + commonware_runtime::Storage
+        + commonware_runtime::Metrics
+        + commonware_runtime::BufferPooler
+        + Send
+        + Sync
+        + 'static,
     B: coro::backend::Backend,
     A: coro::single_sequencer::Application,
 {
